@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::*;
-use soroban_sdk::{testutils::Address as _, Address, Env, Map, String};
+use soroban_sdk::{testutils::{Address as _, Events}, Address, Env, IntoVal, Map, String, Symbol};
 
 #[test]
 fn test_initialize_and_getters() {
@@ -423,4 +423,161 @@ fn test_fee_queries_not_initialized_return_defaults() {
         AttestationEngineContract::get_collected_fees(e.clone(), asset.clone())
     });
     assert_eq!(collected_fees, 0);
+}
+
+fn setup_attestation_with_commitment(max_loss_percent: u32) -> (Env, Address, Address, String, Address) {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let attestation_id = e.register_contract(None, AttestationEngineContract);
+    let core_id = e.register_contract(None, commitment_core::CommitmentCoreContract);
+    let admin = Address::generate(&e);
+    let verifier = Address::generate(&e);
+    let commitment_id = String::from_str(&e, "drawdown_test_commitment");
+
+    e.as_contract(&attestation_id, || {
+        AttestationEngineContract::initialize(e.clone(), admin.clone(), core_id.clone()).unwrap();
+    });
+
+    let commitment = create_mock_commitment_with_status(
+        &e,
+        "drawdown_test_commitment",
+        "active",
+        1_000,
+        1_000,
+        max_loss_percent,
+    );
+    e.as_contract(&core_id, || {
+        e.storage().instance().set(
+            &commitment_core::DataKey::Commitment(commitment_id.clone()),
+            &commitment,
+        );
+    });
+
+    (e, attestation_id, core_id, commitment_id, verifier)
+}
+
+#[test]
+fn test_record_drawdown_within_max_loss_no_violation() {
+    let (e, attestation_id, _core_id, commitment_id, verifier) =
+        setup_attestation_with_commitment(10);
+
+    let before_events = e.events().all().len();
+
+    let result = e.as_contract(&attestation_id, || {
+        AttestationEngineContract::record_drawdown(
+            e.clone(),
+            verifier.clone(),
+            commitment_id.clone(),
+            5,
+        )
+    });
+    assert_eq!(result, Ok(()));
+
+    let attestations = e.as_contract(&attestation_id, || {
+        AttestationEngineContract::get_attestations(e.clone(), commitment_id.clone())
+    });
+    assert_eq!(attestations.len(), 1);
+    let att = attestations.get(0).unwrap();
+    assert!(att.is_compliant);
+    assert_eq!(att.attestation_type, String::from_str(&e, "drawdown"));
+
+    let stored_metrics = e.as_contract(&attestation_id, || {
+        AttestationEngineContract::get_stored_health_metrics(e.clone(), commitment_id.clone())
+            .unwrap()
+    });
+    assert_eq!(stored_metrics.drawdown_percent, 5);
+
+    let total_violations: u64 = e.as_contract(&attestation_id, || {
+        e.storage()
+            .instance()
+            .get(&DataKey::TotalViolations)
+            .unwrap_or(0u64)
+    });
+    assert_eq!(total_violations, 0);
+
+    let events = e.events().all();
+    assert_eq!(events.len(), before_events + 2);
+    let drawdown_symbol = Symbol::new(&e, "DrawdownRecorded").into_val(&e);
+    let has_drawdown = events.iter().any(|ev| {
+        ev.1.first()
+            .map_or(false, |t| t.shallow_eq(&drawdown_symbol))
+    });
+    assert!(has_drawdown);
+}
+
+#[test]
+fn test_record_drawdown_exceeds_max_loss_records_violation_and_updates_metrics() {
+    let (e, attestation_id, _core_id, commitment_id, verifier) =
+        setup_attestation_with_commitment(10);
+
+    // Seed a known compliance score so we can assert non-compliant drawdown
+    // does not receive the compliant bonus.
+    e.as_contract(&attestation_id, || {
+        let seeded = HealthMetrics {
+            commitment_id: commitment_id.clone(),
+            current_value: 0,
+            initial_value: 0,
+            drawdown_percent: 0,
+            fees_generated: 0,
+            volatility_exposure: 0,
+            last_attestation: 0,
+            compliance_score: 90,
+        };
+        e.storage()
+            .persistent()
+            .set(&DataKey::HealthMetrics(commitment_id.clone()), &seeded);
+    });
+
+    let before_events = e.events().all().len();
+
+    let result = e.as_contract(&attestation_id, || {
+        AttestationEngineContract::record_drawdown(
+            e.clone(),
+            verifier.clone(),
+            commitment_id.clone(),
+            15,
+        )
+    });
+    assert_eq!(result, Ok(()));
+
+    let attestations = e.as_contract(&attestation_id, || {
+        AttestationEngineContract::get_attestations(e.clone(), commitment_id.clone())
+    });
+    assert_eq!(attestations.len(), 1);
+    let att = attestations.get(0).unwrap();
+    assert!(!att.is_compliant);
+    assert_eq!(att.attestation_type, String::from_str(&e, "drawdown"));
+
+    let stored_metrics = e.as_contract(&attestation_id, || {
+        AttestationEngineContract::get_stored_health_metrics(e.clone(), commitment_id.clone())
+            .unwrap()
+    });
+    assert_eq!(stored_metrics.drawdown_percent, 15);
+    assert_eq!(stored_metrics.compliance_score, 90);
+    assert!(stored_metrics.last_attestation > 0);
+
+    let total_violations: u64 = e.as_contract(&attestation_id, || {
+        e.storage()
+            .instance()
+            .get(&DataKey::TotalViolations)
+            .unwrap_or(0u64)
+    });
+    assert_eq!(total_violations, 1);
+
+    // Both AttestationRecorded and DrawdownRecorded should be emitted.
+    let events = e.events().all();
+    assert!(events.len() >= before_events + 2);
+    let drawdown_symbol = Symbol::new(&e, "DrawdownRecorded").into_val(&e);
+    let attestation_symbol = Symbol::new(&e, "AttestationRecorded").into_val(&e);
+    let has_drawdown = events.iter().any(|ev| {
+        ev.1.first()
+            .map_or(false, |t| t.shallow_eq(&drawdown_symbol))
+    });
+    let has_attestation = events.iter().any(|ev| {
+        ev.1.first()
+            .map_or(false, |t| t.shallow_eq(&attestation_symbol))
+    });
+    assert!(has_drawdown);
+    assert!(has_attestation);
 }
